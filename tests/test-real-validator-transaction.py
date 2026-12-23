@@ -215,7 +215,7 @@ def recover_ns(lib: dict, txid: str, source: Path | None = None,
     return argparse.Namespace(
         target=str(lib["target"]), transaction=txid,
         source=str(source) if source is not None else None,
-        validator_source=validator_source)
+        validator_source=validator_source, game_stopped=True)
 
 
 def receipt_files(target: Path) -> list[Path]:

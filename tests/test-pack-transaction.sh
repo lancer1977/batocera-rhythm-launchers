@@ -28,8 +28,8 @@ def setup(name):
  args=type('A',(),dict(plan=str(planfile),source=str(source),target=str(target),inventory=str(inv),validator_source=str(base/'validator'),pack='pack:Group',runtime='stepmania-flatpak',profile='fixture',game_stopped=True))()
  return root,source,target,plan,args
 def invoke(target,tid): return type('A',(),dict(target=str(target),transaction=tid))()
-def recover_args(target,tid,source=None,validator_source=None):
- return type('A',(),dict(target=str(target),transaction=tid,source=str(source) if source else None,
+def recover_args(target,tid,source=None,validator_source=None,game_stopped=True):
+ return type('A',(),dict(target=str(target),transaction=tid,game_stopped=game_stopped,source=str(source) if source else None,
                           validator_source=str(validator_source) if validator_source else None))()
 
 # Apply, receipt ownership, recover idempotence, and rollback.
@@ -273,5 +273,38 @@ r,s,t,p,a=setup('issue20-fifo'); rec=tx.apply(a); chart=t/'Group'/'Song'/'chart.
 code='import sys; sys.path.insert(0,sys.argv[1]); import rhythm_pack_transaction as tx; root=sys.argv[2]; args=type("A",(),dict(target=root,transaction=sys.argv[3]))();\nfor rollback in (False,True):\n try: tx.recover(args,rollback=rollback)\n except RuntimeError: pass'
 subprocess.run([sys.executable,'-c',code,os.environ['REPO'],str(t),rec['id']],timeout=3,check=True)
 assert chart.exists()
+# PR 22 review: recovery activation needs the stopped-runtime acknowledgment.
+r,s,t,p,a=setup('recover-needs-game-stopped')
+def stop_before(point):
+ if point=='before-activation': raise OSError('fixture interruption')
+try: tx.apply(a,stop_before); raise AssertionError('fixture interruption did not fire')
+except OSError: pass
+tid=next((t/tx.STATE_DIR).glob('*.json')).stem
+assert tx.recover(invoke(t,tid))['status']=='staging-ready'
+try: tx.recover(recover_args(t,tid,s,base/'validator',game_stopped=False)); raise AssertionError('activated without acknowledgment')
+except RuntimeError as exc: assert '--game-stopped' in str(exc), exc
+assert not (t/'Group').exists()
+
+# PR 22 review: a preserved-content rollback exits nonzero; a clean one exits zero.
+r,s,t,p,a=setup('rollback-exit-code'); rec=tx.apply(a)
+keep=t/'Group'/'keep.txt'; keep.write_text('operator file')
+cli=['rollback','--target',str(t),'--transaction',rec['id']]
+assert tx.main(cli)==1
+keep.unlink(); r,s,t,p,a=setup('rollback-exit-code-clean'); rec=tx.apply(a)
+assert tx.main(['rollback','--target',str(t),'--transaction',rec['id']])==0
+
+# PR 22 review: preview blocks a target inside the source and a file where a target directory must go.
+r,s,t,p,a=setup('preview-target-blockers')
+def blockers(target):
+ ns=type('A',(),dict(source=str(s),target=str(target),inventory=a.inventory,validator_report=None,validator_source=a.validator_source,validator_version=None,pack='pack:Group',runtime='stepmania-flatpak',profile='fixture'))()
+ out=preview.preview(ns); assert out['status']!='READY', out; return out['blockers']
+(s/'nested').mkdir(); assert 'target-inside-source' in blockers(s/'nested')
+(t/'Group').write_text('operator file'); assert 'target-conflict-unsupported-entry' in blockers(t)
+
+# PR 22: entries written after a directory descriptor is opened are listed (btrfs fixes the range at open).
+late=base/'late-listing'; late.mkdir(); fd=os.open(late,os.O_RDONLY|os.O_DIRECTORY)
+try: (late/'written-after-open').write_text('x'); assert tx.list_fd(fd)==['written-after-open']
+finally: os.close(fd)
+
 print('PASS: staged pack transaction fixture cases')
 PY

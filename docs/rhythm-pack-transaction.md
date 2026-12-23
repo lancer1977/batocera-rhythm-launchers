@@ -29,10 +29,12 @@ When recovery needs to activate a staged pack, provide the original live library
 ```sh
 python3 rhythm_pack_transaction.py recover --target "$SONGS_ROOT" \
   --transaction TRANSACTION_ID --source "$LIBRARY_ROOT" \
-  --validator-source "$VALIDATOR_SOURCE"
+  --validator-source "$VALIDATOR_SOURCE" --game-stopped
 ```
 
 Recovery refuses activation if those inputs are missing, the live validator/source has drifted, or the receipt lacks the original activation validation provenance. The staged directory and ownership receipt are preserved for inspection or rollback. Rollback does not require these arguments. Recovery of an already-active transaction verifies the owned content and may refresh its durable receipt; it does not activate new content and remains idempotent.
+
+Activating a staged pack during recovery also requires `--game-stopped`. A rollback that ends in `rollback-conflict` exits 1.
 
 Rollback removes only unchanged transaction-owned files. It preserves modified files and unrelated content, reports conflicts, and removes directories only when empty. Recovery around activation checks the receipt, stage, destination, and exact owned hashes; uncertain destinations are preserved as conflicts. Repeating recovery/rollback is safe.
 

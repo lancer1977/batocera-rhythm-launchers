@@ -170,6 +170,10 @@ def inspect_target(target: Path, destination: PurePosixPath, actual: str, blocke
         return "conflict", None
     try:
         if not dest.exists():
+            if any(parent.exists() and not parent.is_dir()
+                   for parent in dest.parents if parent.is_relative_to(target)):
+                blockers.append("target-conflict-unsupported-entry")
+                return "conflict", None
             return "absent", None
         if not dest.is_file():
             blockers.append("target-conflict-unsupported-entry")
@@ -193,6 +197,9 @@ def preview(args: argparse.Namespace) -> dict:
     blockers: list[str] = []
     entries: list[dict] = []
     inventory_shape_ok = False
+    # Staging and receipts written into the source would change the snapshot apply revalidates.
+    if within(source.resolve(), target.resolve()):
+        blockers.append("target-inside-source")
     try:
         inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
         inventory_shape_ok = valid_inventory_shape(inventory)

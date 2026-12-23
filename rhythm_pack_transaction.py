@@ -317,6 +317,13 @@ def remove_marker(fd: int, receipt: dict) -> bool:
     return True
 
 
+def list_fd(directory_fd: int) -> list[str]:
+    """List an already-open directory, including entries created after it was opened."""
+    # btrfs fixes a directory descriptor's readdir range at open time; rewinding refreshes it.
+    os.lseek(directory_fd, 0, os.SEEK_SET)
+    return os.listdir(directory_fd)
+
+
 def verify_tree(root_fd: int, files: list[dict], *, owned_marker: bool = False) -> tuple[bool, list[str]]:
     conflicts = []
     expected = {item["path"] for item in files}
@@ -325,7 +332,7 @@ def verify_tree(root_fd: int, files: list[dict], *, owned_marker: bool = False) 
     observed: set[str] = set()
 
     def walk(directory_fd: int, prefix: str = "") -> None:
-        for name in os.listdir(directory_fd):
+        for name in list_fd(directory_fd):
             info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             relative = f"{prefix}/{name}" if prefix else name
             if stat.S_ISDIR(info.st_mode):
@@ -371,7 +378,7 @@ def remaining_entries(root_fd: int, *, ignore_marker: bool = False) -> list[str]
     entries = []
 
     def walk(directory_fd: int, prefix: str = "") -> None:
-        for name in os.listdir(directory_fd):
+        for name in list_fd(directory_fd):
             if not prefix and ignore_marker and name == OWNER_MARKER:
                 continue
             info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
@@ -634,6 +641,7 @@ def recover(args, rollback=False) -> dict:
                             conflicts.append("owned-directory-replaced")
                         else:
                             os.rmdir(name, dir_fd=target_fd)
+                            os.fsync(target_fd)
                     except OSError: conflicts.append("directory-not-empty")
                 elif not conflicts:
                     conflicts.append("ownership-marker-changed")
@@ -664,6 +672,8 @@ def recover(args, rollback=False) -> dict:
                 else:
                     if not getattr(args, "source", None) or not getattr(args, "validator_source", None):
                         fail("staged recovery activation requires --source and --validator-source")
+                    if not getattr(args, "game_stopped", False):
+                        fail("--game-stopped acknowledgement is required to activate a staged pack")
                     source = Path(args.source).absolute()
                     validator_source = Path(args.validator_source).absolute()
                     live_report, live_version, live_snapshot = preview.run_live_validator(source, validator_source)
@@ -719,6 +729,8 @@ def parser() -> argparse.ArgumentParser:
     tx_p.add_argument("--transaction", required=True)
     tx_p.add_argument("--source")
     tx_p.add_argument("--validator-source")
+    tx_p.add_argument("--game-stopped", action="store_true",
+                      help="acknowledge the runtime is stopped; required to activate a staged pack")
     rb_p = sub.add_parser("rollback", help="remove only unchanged transaction-owned files")
     rb_p.add_argument("--target", required=True)
     rb_p.add_argument("--transaction", required=True)
@@ -735,7 +747,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             result = recover(args, rollback=args.command == "rollback")
         print(json.dumps(result, indent=2, sort_keys=True))
-        return 0
+        # A rollback that had to preserve content is not a success for shell callers.
+        return 1 if result.get("status") == "rollback-conflict" else 0
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
