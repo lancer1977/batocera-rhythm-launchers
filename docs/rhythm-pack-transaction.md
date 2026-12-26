@@ -38,6 +38,23 @@ Activating a staged pack during recovery also requires `--game-stopped`. A rollb
 
 Rollback removes only unchanged transaction-owned files. It preserves modified files and unrelated content, reports conflicts, and removes directories only when empty. Recovery around activation checks the receipt, stage, destination, and exact owned hashes; uncertain destinations are preserved as conflicts. Repeating recovery/rollback is safe.
 
+### Interrupted rollback
+
+If rollback stops partway, run the same `rollback` command again. The receipt
+shows `rolling-back` until it finishes, and plain `recover` refuses to activate
+or adopt that transaction. After all installed files are removed, the emptied
+pack directory is renamed to the transaction's private
+`.rhythm-pack-stage-TRANSACTION_ID` name before its marker is deleted, so a rerun
+can finish without guessing about a directory at the pack's own name.
+
+The rerun either ends `rolled-back` or preserves what it cannot remove. A
+`rollback-conflict` receipt lists each path (relative to Songs) and why under
+`remaining`; clear those yourself and run `rollback` again. An ownership failure
+exits 1 with an error naming the directories left untouched. A transaction
+interrupted by an earlier version of this tool, between removing the marker and
+recording the result, has no progress record and still needs manual inspection.
+Older versions reject receipts that are in the `rolling-back` state.
+
 Plans must come from `rhythm_pack_preview.py` with `--validator-source` and be stored outside source and target trees. Example:
 
 ```sh

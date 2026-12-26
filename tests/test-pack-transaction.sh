@@ -18,11 +18,13 @@ base=pathlib.Path(os.environ['FIXTURE_ROOT'])
 validator=base/'validator'/'stepmania_song_validator'; validator.mkdir(parents=True)
 (validator/'__init__.py').write_text('__version__ = "0.1.0"\n')
 (validator/'cli.py').write_text('''import json\nfrom pathlib import Path\ndef main(argv):\n p=Path(argv[0]); charts=list(p.rglob("*.sm")); bad=[x for x in charts if not x.read_text().rstrip().endswith(";")]\n findings=[{"category":"fixture","severity":"error","code":"BAD","message":"fixture","path":str(x)} for x in bad]\n print(json.dumps({"library_path":str(p),"songs_scanned":len(charts),"charts_scanned":len(charts),"error_count":len(bad),"warning_count":0,"ok":not bad,"findings":findings}))\n return int(bool(bad))\n''')
-def setup(name):
+def setup(name,songs=('Song',)):
  root=base/name; source=root/'source'; target=root/'target'; inv=root/'inventory.json'; planfile=root/'plan.json'
- (source/'Group'/'Song').mkdir(parents=True); target.mkdir(parents=True)
- chart=source/'Group'/'Song'/'chart.sm'; chart.write_text('synthetic chart fixture;\n'); h=hashlib.sha256(chart.read_bytes()).hexdigest()
- inv.write_text(json.dumps({"schemaVersion":1,"identityVersion":1,"installationRoot":str(source),"diagnostics":[],"packs":[{"packId":"pack:Group","relativeLocation":"Group","diagnostics":[],"assets":[],"songs":[{"relativeLocation":"Group/Song","diagnostics":[],"assets":[],"charts":[{"sourceRelativeLocation":"Group/Song/chart.sm","sourceRevision":h}]}]}]}))
+ target.mkdir(parents=True)
+ for song in songs:
+  (source/'Group'/song).mkdir(parents=True); (source/'Group'/song/'chart.sm').write_text('synthetic chart fixture;\n')
+ h=hashlib.sha256(b'synthetic chart fixture;\n').hexdigest()
+ inv.write_text(json.dumps({"schemaVersion":1,"identityVersion":1,"installationRoot":str(source),"diagnostics":[],"packs":[{"packId":"pack:Group","relativeLocation":"Group","diagnostics":[],"assets":[],"songs":[{"relativeLocation":"Group/"+song,"diagnostics":[],"assets":[],"charts":[{"sourceRelativeLocation":"Group/"+song+"/chart.sm","sourceRevision":h}]} for song in songs]}]}))
  ns=type('A',(),dict(source=str(source),target=str(target),inventory=str(inv),validator_report=None,validator_source=str(base/'validator'),validator_version=None,pack='pack:Group',runtime='stepmania-flatpak',profile='fixture'))()
  plan=preview.preview(ns); assert plan['status']=='READY',plan; planfile.write_text(json.dumps(plan))
  args=type('A',(),dict(plan=str(planfile),source=str(source),target=str(target),inventory=str(inv),validator_source=str(base/'validator'),pack='pack:Group',runtime='stepmania-flatpak',profile='fixture',game_stopped=True))()
@@ -305,6 +307,103 @@ def blockers(target):
 late=base/'late-listing'; late.mkdir(); fd=os.open(late,os.O_RDONLY|os.O_DIRECTORY)
 try: (late/'written-after-open').write_text('x'); assert tx.list_fd(fd)==['written-after-open']
 finally: os.close(fd)
+
+# Issue 36: stop the process at every rollback step, run rollback again, check the final state.
+def two_songs(name, stage_only):
+ root,source,target,plan,args=setup(name,songs=('Song','Song2'))
+ if stage_only:
+  try: tx.apply(args,stop_before); raise AssertionError('fixture interruption did not fire')
+  except OSError: pass
+  tid=next((target/tx.STATE_DIR).glob('*.json')).stem
+ else: tid=tx.apply(args)['id']
+ (target/'Other').mkdir(); (target/'Other'/'keep.txt').write_text('unrelated\n')
+ return source,target,tid
+def receipt_of(target,tid): return json.loads((target/tx.STATE_DIR/(tid+'.json')).read_text())
+def interrupted_rollback(target,tid,stop_at):
+ """Run rollback in a child that dies, with no cleanup, at the stop_at-th step."""
+ pid=os.fork()
+ if pid==0:
+  seen=[0]
+  def die(point):
+   seen[0]+=1
+   if seen[0]==stop_at: os._exit(42)
+  try: tx.recover(invoke(target,tid),rollback=True,hook=die)
+  except BaseException: os._exit(1)
+  os._exit(0)
+ code=os.waitstatus_to_exitcode(os.waitpid(pid,0)[1]); assert code in (0,42),code
+ return code==42
+def assert_gone(target,tid):
+ assert sorted(x.name for x in target.iterdir())==[tx.STATE_DIR,'Other'], list(target.iterdir())
+ assert (target/'Other'/'keep.txt').read_text()=='unrelated\n'
+ receipt=receipt_of(target,tid)
+ assert receipt['status']=='rolled-back' and not {'conflicts','remaining','rollbackPhase'} & set(receipt), receipt
+
+for stage_only in (False,True):
+ label='staged' if stage_only else 'active'
+ source,target,tid=two_songs('issue36-points-'+label,stage_only); points=[]
+ tx.recover(invoke(target,tid),rollback=True,hook=points.append); assert_gone(target,tid)
+ expected={'rollback-started','rollback-file-removed','rollback-directory-removed','rollback-retiring','rollback-marker-removed','rollback-directory-retired'}
+ if not stage_only: expected.add('rollback-directory-renamed')
+ assert set(points)==expected and points.count('rollback-file-removed')==2, points
+ for stop_at,point in enumerate(points,1):
+  # Rerun once, and also interrupt the rerun at its own first step.
+  for twice in (False,True):
+   source,target,tid=two_songs(f'issue36-{label}-{stop_at}-{twice}',stage_only)
+   assert interrupted_rollback(target,tid,stop_at), point
+   assert receipt_of(target,tid)['status']=='rolling-back', point
+   try: tx.recover(recover_args(target,tid,source,base/'validator')); raise AssertionError('recover resumed an interrupted rollback at '+point)
+   except RuntimeError as exc: assert 'run rollback again' in str(exc), exc
+   if twice: interrupted_rollback(target,tid,1)
+   assert tx.main(['rollback','--target',str(target),'--transaction',tid])==0, point
+   assert_gone(target,tid)
+
+  # Content that appears after the interruption is kept, located and explained.
+  source,target,tid=two_songs(f'issue36-{label}-{stop_at}-added',stage_only)
+  assert interrupted_rollback(target,tid,stop_at)
+  stage=target/(tx.STAGE_PREFIX+tid); pack=target/'Group'
+  home=stage if stage.is_dir() else pack
+  if not home.is_dir(): home=pack; home.mkdir()  # tool directory already removed
+  added=home/'operator.txt'; added.write_text('operator file\n')
+  out=tx.recover(invoke(target,tid),rollback=True)
+  assert added.read_text()=='operator file\n', point
+  if point=='rollback-directory-retired':
+   assert out['status']=='rolled-back', out
+  else:
+   assert out['status']=='rollback-conflict', (point,out)
+   where=str(added.relative_to(target))
+   assert [x['path'] for x in out['remaining']]==[where] and out['remaining'][0]['reason'], (point,out)
+   assert tx.main(['rollback','--target',str(target),'--transaction',tid])==1
+   added.unlink()
+   assert tx.recover(invoke(target,tid),rollback=True)['status']=='rolled-back', point
+   assert_gone(target,tid)
+
+# Issue 36: a file restored after its removal was recorded is not removed again.
+source,target,tid=two_songs('issue36-restored',False)
+points=[]; s2,t2,tid2=two_songs('issue36-restored-probe',False); tx.recover(invoke(t2,tid2),rollback=True,hook=points.append)
+assert interrupted_rollback(target,tid,points.index('rollback-retiring')+1)
+restored=target/'Group'/'Song'/'chart.sm'; restored.parent.mkdir(); restored.write_bytes((source/'Group'/'Song'/'chart.sm').read_bytes())
+out=tx.recover(invoke(target,tid),rollback=True)
+assert out['status']=='rollback-conflict' and restored.is_file(), out
+assert 'Group/Song/chart.sm' in [x['path'] for x in out['remaining']], out
+
+# Issue 36: a replacement at the pack or private name is never removed.
+for name_of in (lambda target,tid: target/'Group', lambda target,tid: target/(tx.STAGE_PREFIX+tid)):
+ source,target,tid=two_songs('issue36-replaced-'+name_of(pathlib.Path('.'),'x').name,False)
+ assert interrupted_rollback(target,tid,points.index('rollback-marker-removed')+1)
+ stage=target/(tx.STAGE_PREFIX+tid); aside=target.parent/'aside'; stage.rename(aside)
+ replacement=name_of(target,tid); replacement.mkdir()
+ out=tx.recover(invoke(target,tid),rollback=True)
+ assert replacement.is_dir(), out
+ if replacement.name=='Group': assert out['status']=='rolled-back', out
+ else: assert out['status']=='rollback-conflict' and out['remaining'][0]['path']==replacement.name, out
+
+# Issue 36: with no progress record (older tool), a markerless directory is reported, not removed.
+source,target,tid=two_songs('issue36-legacy',False)
+for path in sorted((target/'Group').rglob('*'),key=lambda x:len(x.parts),reverse=True):
+ path.rmdir() if path.is_dir() else path.unlink()
+try: tx.recover(invoke(target,tid),rollback=True); raise AssertionError('unproven directory removed')
+except RuntimeError as exc: assert 'left untouched' in str(exc) and 'Group' in str(exc), exc
+assert (target/'Group').is_dir() and receipt_of(target,tid)['remaining'][0]['path']=='Group'
 
 print('PASS: staged pack transaction fixture cases')
 PY

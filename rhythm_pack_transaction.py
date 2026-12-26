@@ -157,7 +157,8 @@ def load_receipt(state_fd: int, txid: str) -> dict:
         fail("receipt unavailable or invalid")
     if (value.get("stageDirectory") != STAGE_PREFIX + txid
             or value.get("before") != {"packRoot": "absent"}
-            or value.get("status") not in {"staging", "staging-ready", "activation-pending", "active", "conflict", "rollback-conflict", "rolled-back"}
+            or value.get("status") not in {"staging", "staging-ready", "activation-pending", "active", "conflict", "rolling-back", "rollback-conflict", "rolled-back"}
+            or value.get("rollbackPhase") not in (None, "retiring")
             or value.get("runtime") not in {"stepmania-flatpak", "itgmania-portable"}
             or not isinstance(value.get("profile"), str) or not value["profile"]
             or not isinstance(value.get("packId"), str) or not value["packId"]
@@ -403,7 +404,7 @@ def remaining_entries(root_fd: int, *, ignore_marker: bool = False) -> list[str]
     return entries
 
 
-def remove_owned(root_fd: int, files: list[dict]) -> list[str]:
+def remove_owned(root_fd: int, files: list[dict], hook=None) -> list[str]:
     conflicts = []
     for item in reversed(files):
         parts = validate_rel(item["path"])
@@ -419,6 +420,10 @@ def remove_owned(root_fd: int, files: list[dict]) -> list[str]:
                 finally:
                     os.close(fd)
                 os.unlink(parts[-1], dir_fd=parent)
+                # Removals must be durable before the receipt can say they happened.
+                os.fsync(parent)
+                if hook:
+                    hook("rollback-file-removed")
             finally:
                 os.close(parent)
         except FileNotFoundError:
@@ -434,12 +439,145 @@ def remove_owned(root_fd: int, files: list[dict]) -> list[str]:
             parent = ensure_dir(root_fd, parts[:-1], create=False)
             try:
                 os.rmdir(parts[-1], dir_fd=parent)
+                os.fsync(parent)
+                if hook:
+                    hook("rollback-directory-removed")
             finally:
                 os.close(parent)
         except OSError:
             pass
     conflicts.extend(remaining_entries(root_fd, ignore_marker=True))
     return sorted(set(conflicts))
+
+
+def describe_remaining(name: str, entries: list[str], files: list[dict]) -> list[dict]:
+    """Say where each preserved entry is (relative to Songs) and why it was kept."""
+    owned = {item["path"] for item in files}
+    remaining = []
+    for entry in entries:
+        if entry == "unsupported-tree-entry":
+            path, reason = name, "the directory could not be fully listed"
+        else:
+            path = f"{name}/{entry}"
+            if entry in owned:
+                reason = "installed file was changed or could not be removed"
+            elif entry == OWNER_MARKER:
+                reason = "ownership marker was changed or cannot be verified"
+            else:
+                reason = "not an installed file of this transaction"
+        remaining.append({"path": path, "reason": reason})
+    return remaining
+
+
+def settle_rollback(state_fd: int, receipt: dict, conflicts: list[str], remaining: list[dict]) -> dict:
+    """Durably record how a rollback attempt ended."""
+    if conflicts:
+        receipt.update(status="rollback-conflict", conflicts=conflicts, remaining=remaining)
+    else:
+        receipt["status"] = "rolled-back"
+        for key in ("conflicts", "remaining", "rollbackPhase"):
+            receipt.pop(key, None)
+    atomic_receipt(state_fd, receipt)
+    return receipt
+
+
+def rollback_owned(target_fd: int, state_fd: int, name: str, owned_fd: int, receipt: dict, hook=None) -> dict:
+    """Remove a proven-owned pack. Every step may be interrupted and run again."""
+    def step(point: str) -> None:
+        if hook:
+            hook(point)
+
+    if not path_matches_fd(target_fd, name, owned_fd) or not verify_ownership(owned_fd, receipt):
+        fail("owned directory was replaced during rollback; manual inspection required")
+    files = receipt["files"]
+    stage = receipt["stageDirectory"]
+    receipt["status"] = "rolling-back"
+    atomic_receipt(state_fd, receipt)
+    step("rollback-started")
+    if receipt.get("rollbackPhase") == "retiring":
+        # Every installed file was already removed; anything present now arrived later.
+        conflicts = sorted(remaining_entries(owned_fd, ignore_marker=True))
+    else:
+        conflicts = remove_owned(owned_fd, files, hook)
+        if not conflicts:
+            receipt["rollbackPhase"] = "retiring"
+            atomic_receipt(state_fd, receipt)
+            step("rollback-retiring")
+
+    def stopped(code: str) -> dict:
+        return settle_rollback(state_fd, receipt, [code], [{"path": name, "reason": code}])
+
+    if not conflicts and name != stage:
+        # Retire under the transaction's private name. Once the marker is gone, only
+        # that name lets a rerun tell this directory from one an operator created.
+        if not path_matches_fd(target_fd, name, owned_fd):
+            return stopped("owned-directory-replaced")
+        try:
+            rename_noreplace(name, stage, target_fd, target_fd)
+        except (OSError, RuntimeError):
+            return settle_rollback(state_fd, receipt, ["retirement-rename-failed"], [
+                {"path": name, "reason": f"could not be renamed to {stage}; check that nothing occupies it"}])
+        os.fsync(target_fd)
+        name = stage
+        step("rollback-directory-renamed")
+        conflicts = sorted(remaining_entries(owned_fd, ignore_marker=True))
+    if conflicts:
+        return settle_rollback(state_fd, receipt, conflicts, describe_remaining(name, conflicts, files))
+    if not remove_marker(owned_fd, receipt):
+        return stopped("ownership-marker-changed")
+    step("rollback-marker-removed")
+    try:
+        if not path_matches_fd(target_fd, name, owned_fd):
+            return stopped("owned-directory-replaced")
+        os.rmdir(name, dir_fd=target_fd)
+        os.fsync(target_fd)
+    except OSError:
+        return stopped("directory-not-empty")
+    step("rollback-directory-retired")
+    return settle_rollback(state_fd, receipt, [], [])
+
+
+def finish_retirement(target_fd: int, state_fd: int, receipt: dict) -> dict:
+    """Finish a rollback whose installed files are gone and whose marker proof is too."""
+    stage = receipt["stageDirectory"]
+    root = receipt["packRoot"]
+    ownership = receipt["ownership"]
+    identity = {"device": ownership["device"], "inode": ownership["inode"]}
+
+    def keep(path: str, reason: str) -> dict:
+        return settle_rollback(state_fd, receipt, [path], [{"path": path, "reason": reason}])
+
+    try:
+        fd = open_child_dir(target_fd, stage)
+    except FileNotFoundError:
+        # Either removal finished, or the pack was never renamed and its marker was altered.
+        try:
+            fd = open_child_dir(target_fd, root)
+        except (FileNotFoundError, NotADirectoryError):
+            return settle_rollback(state_fd, receipt, [], [])
+        try:
+            if stage_identity(fd) == identity and OWNER_MARKER in list_fd(fd):
+                return keep(root, "ownership marker was changed or cannot be verified")
+        finally:
+            os.close(fd)
+        return settle_rollback(state_fd, receipt, [], [])
+    except OSError:
+        return keep(stage, "is not a directory this transaction can open")
+    try:
+        if stage_identity(fd) != identity:
+            return keep(stage, "is not the directory this transaction created")
+        entries = sorted(remaining_entries(fd))
+        if entries:
+            return settle_rollback(state_fd, receipt, entries,
+                                   describe_remaining(stage, entries, receipt["files"]))
+        try:
+            os.rmdir(stage, dir_fd=target_fd)  # empty-only: cannot remove content
+        except OSError:
+            return keep(stage, "empty directory could not be removed")
+        os.fsync(target_fd)
+        return settle_rollback(state_fd, receipt, [], [])
+    finally:
+        os.close(fd)
 
 
 def fresh_plan(args) -> tuple[dict, dict]:
@@ -571,7 +709,7 @@ def apply(args, hook=None) -> dict:
         os.close(target_fd)
 
 
-def recover(args, rollback=False) -> dict:
+def recover(args, rollback=False, hook=None) -> dict:
     target = Path(args.target).absolute()
     target_fd = open_directory_walk(str(target), create=False)
     state_fd = None
@@ -586,6 +724,8 @@ def recover(args, rollback=False) -> dict:
             if rollback:
                 return receipt
             fail("transaction has already been rolled back")
+        if not rollback and (status == "rolling-back" or receipt.get("rollbackPhase")):
+            fail("a rollback of this transaction has not finished; run rollback again")
         if receipt.get("ownership") is None:
             receipt["status"] = "conflict"
             receipt["conflicts"] = ["missing-ownership-evidence"]
@@ -612,11 +752,21 @@ def recover(args, rollback=False) -> dict:
             atomic_receipt(state_fd, receipt)
             fail("multiple directories claim transaction ownership")
         if not owned:
+            if rollback and receipt.get("rollbackPhase") == "retiring":
+                return finish_retirement(target_fd, state_fd, receipt)
             if candidates:
                 receipt["status"] = "conflict"
                 receipt["conflicts"] = ["ownership-mismatch"]
+                detail = ""
+                if rollback:
+                    present = ", ".join(candidate for candidate, _, _ in candidates)
+                    receipt["remaining"] = [
+                        {"path": candidate,
+                         "reason": "cannot be proven to be this transaction's directory; nothing in it was removed"}
+                        for candidate, _, _ in candidates]
+                    detail = f" (left untouched in {target}: {present})"
                 atomic_receipt(state_fd, receipt)
-                fail("candidate directory ownership mismatch; manual inspection required")
+                fail("candidate directory ownership mismatch; manual inspection required" + detail)
             if status in ("staging", "staging-ready") and not rollback:
                 return receipt
             if status in ("staging", "staging-ready") and rollback:
@@ -626,29 +776,15 @@ def recover(args, rollback=False) -> dict:
             receipt["status"] = "conflict"
             receipt["conflicts"] = ["owned-directory-missing"]
             atomic_receipt(state_fd, receipt)
-            fail("owned directory is missing; manual inspection required")
+            fail(f"owned directory is missing; manual inspection required (neither {root} nor "
+                 f"{receipt['stageDirectory']} exists in {target})")
 
         name, owned_fd = owned[0]
         try:
-            ok, conflicts = verify_tree(owned_fd, receipt["files"], owned_marker=True)
             if rollback:
-                if not path_matches_fd(target_fd, name, owned_fd) or not verify_ownership(owned_fd, receipt):
-                    fail("owned directory was replaced during rollback; manual inspection required")
-                conflicts = remove_owned(owned_fd, receipt["files"])
-                if not conflicts and remove_marker(owned_fd, receipt):
-                    try:
-                        if not path_matches_fd(target_fd, name, owned_fd):
-                            conflicts.append("owned-directory-replaced")
-                        else:
-                            os.rmdir(name, dir_fd=target_fd)
-                            os.fsync(target_fd)
-                    except OSError: conflicts.append("directory-not-empty")
-                elif not conflicts:
-                    conflicts.append("ownership-marker-changed")
-                receipt["status"] = "rolled-back" if not conflicts else "rollback-conflict"
-                if conflicts: receipt["conflicts"] = conflicts
-                atomic_receipt(state_fd, receipt)
-            elif not ok:
+                return rollback_owned(target_fd, state_fd, name, owned_fd, receipt, hook)
+            ok, conflicts = verify_tree(owned_fd, receipt["files"], owned_marker=True)
+            if not ok:
                 receipt["status"] = "conflict"
                 receipt["conflicts"] = conflicts
                 atomic_receipt(state_fd, receipt)
